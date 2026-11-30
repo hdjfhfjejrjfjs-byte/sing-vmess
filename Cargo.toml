@@ -1,0 +1,27 @@
+[package]
+name = "sing-vmess"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Pure-Rust async VMess, VLESS, XTLS Vision (safe bypass), XUDP, Cool Mux, and PacketAddr library over sing"
+
+[dependencies]
+aes = "0.8"
+aes-gcm = "0.10"
+async-trait = "0.1"
+bytes = "1"
+chacha20poly1305 = "0.10"
+crc32fast = "1"
+getrandom = "0.2"
+hmac = "0.12"
+md-5 = "0.10"
+parking_lot = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+sha3 = "0.10"
+sing = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing.git", branch = "v5" }
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time", "macros"] }
+
+[dev-dependencies]
+rcgen = "0.13"
+tokio = { version = "1", features = ["full"] }
