@@ -51,6 +51,8 @@ struct VisionReadCore {
     framing: OuterRecordFraming,
     staging: BytesMut,
     outer_frame_remaining: usize,
+    vision_record_gate: bool,
+    record_delivered_in_turn: bool,
     direct_read_active: bool,
 }
 
@@ -59,6 +61,16 @@ impl VisionReadCore {
         if self.direct_read_active {
             // Once direct read is active, outer TLS must not consume any further raw bytes.
             return Poll::Ready(Ok(()));
+        }
+        if self.vision_record_gate && self.record_delivered_in_turn {
+            // Yield back after delivering one complete outer record so `VisionStream` can inspect
+            // its decrypted Vision header (and activate `direct_read` on `COMMAND_PADDING_DIRECT`)
+            // before the outer TLS engine attempts to deframe a subsequent raw spliced record.
+            // Schedule wakeup in case the completed outer record was a 0-plaintext control message
+            // (e.g., TLS 1.3 NewSessionTicket).
+            self.record_delivered_in_turn = false;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
         }
         loop {
             match self.framing {
@@ -78,6 +90,9 @@ impl VisionReadCore {
                         buf.put_slice(&self.staging[..take]);
                         self.staging.advance(take);
                         self.outer_frame_remaining -= take;
+                        if self.outer_frame_remaining == 0 && self.vision_record_gate {
+                            self.record_delivered_in_turn = true;
+                        }
                         return Poll::Ready(Ok(()));
                     }
                     if self.outer_frame_remaining == 0 && self.staging.len() >= 5 {
@@ -94,6 +109,9 @@ impl VisionReadCore {
                         buf.put_slice(&self.staging[..take]);
                         self.staging.advance(take);
                         self.outer_frame_remaining -= take;
+                        if self.outer_frame_remaining == 0 && self.vision_record_gate {
+                            self.record_delivered_in_turn = true;
+                        }
                         return Poll::Ready(Ok(()));
                     }
                     if self.outer_frame_remaining == 0 && self.staging.len() >= 2 {
@@ -153,6 +171,16 @@ pub struct VisionBypassHandle {
 }
 
 impl VisionBypassHandle {
+    pub fn enable_vision_record_gate(&self) {
+        let mut guard = self.read_core.lock();
+        guard.vision_record_gate = true;
+        guard.record_delivered_in_turn = false;
+    }
+
+    pub fn allow_next_outer_record(&self) {
+        self.read_core.lock().record_delivered_in_turn = false;
+    }
+
     pub fn activate_direct_read(&self) {
         self.read_core.lock().direct_read_active = true;
         self.direct_read_switched.store(true, Ordering::Release);
@@ -255,6 +283,8 @@ impl VisionBypassTransport {
             framing,
             staging: BytesMut::with_capacity(16384),
             outer_frame_remaining: 0,
+            vision_record_gate: false,
+            record_delivered_in_turn: false,
             direct_read_active: false,
         }));
         let write_core = Arc::new(Mutex::new(VisionWriteCore { raw_write }));
@@ -310,6 +340,9 @@ pub struct VisionStream<S> {
 
 impl<S> VisionStream<S> {
     pub fn new(inner: S, user_uuid: [u8; 16], bypass: Option<VisionBypassHandle>) -> Self {
+        if let Some(ref b) = bypass {
+            b.enable_vision_record_gate();
+        }
         let can_splice = bypass.is_some();
         Self {
             inner,
@@ -496,6 +529,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for VisionStream<S> {
                 return Pin::new(&mut this.inner).poll_read(cx, buf);
             }
 
+            if let Some(bypass) = &this.bypass {
+                bypass.allow_next_outer_record();
+            }
             let mut scratch = [0u8; XRAY_READ_SCRATCH_SIZE];
             let mut rb = ReadBuf::new(&mut scratch);
             match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {

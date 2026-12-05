@@ -687,3 +687,58 @@ impl<S: AsyncStream> AsyncStream for MuxConnWrapper<S> {
         self.inner.remote_addr()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xudp::XudpPacketConn;
+
+    #[tokio::test]
+    async fn mux_conn_wrapper_short_buffer_reads_and_xudp_bad_status() {
+        // 1) `ca746eb`: reading into a 1-byte buffer smaller than the 6-byte mux header
+        // must succeed and yield the exact payload byte-by-byte without losing frame sync.
+        let (mut server_raw, client_raw) = tokio::io::duplex(4096);
+        let mut wrapper = MuxConnWrapper::new(client_raw, Socksaddr::parse("example.com:443"));
+
+        tokio::spawn(async move {
+            // Send a KeepAlive frame with 2 extra bytes (`length = 6`), then a Keep data frame (`"hello"`), then End.
+            let mut frames = Vec::new();
+            frames.extend_from_slice(&6u16.to_be_bytes());
+            frames.extend_from_slice(&[0, 1, STATUS_KEEP_ALIVE, 0, 0xaa, 0xbb]);
+
+            frames.extend_from_slice(&4u16.to_be_bytes());
+            frames.extend_from_slice(&[0, 1, STATUS_KEEP, OPTION_DATA]);
+            frames.extend_from_slice(&5u16.to_be_bytes());
+            frames.extend_from_slice(b"hello");
+
+            frames.extend_from_slice(&4u16.to_be_bytes());
+            frames.extend_from_slice(&[0, 1, STATUS_END, 0]);
+            server_raw.write_all(&frames).await.unwrap();
+        });
+
+        let mut collected = Vec::new();
+        let mut one = [0u8; 1];
+        loop {
+            let n = wrapper.read(&mut one).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            collected.push(one[0]);
+        }
+        assert_eq!(collected, b"hello");
+
+        // 2) `4acc92a`: unexpected XUDP frame status reports `header[4]` (`0x7f`), not `header[2]`.
+        let (mut bad_srv, bad_cli) = tokio::io::duplex(256);
+        let xudp = XudpPacketConn::new(bad_cli, Socksaddr::parse("1.1.1.1:53"));
+        bad_srv
+            .write_all(&[0, 4, 0x12, 0x34, 0x7f, 0x00])
+            .await
+            .unwrap();
+        let mut pkt = PacketBuf::new_packet();
+        let err = xudp.read_packet(&mut pkt).await.unwrap_err();
+        assert!(
+            err.to_string().contains("127"),
+            "expected status 127 in error, got: {err}"
+        );
+    }
+}
